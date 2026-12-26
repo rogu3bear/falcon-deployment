@@ -10,8 +10,7 @@ import time
 import threading
 import platform
 import requests
-import torch
-from transformers import AutoTokenizer, AutoModelForCausalLM
+import shutil
 import signal
 import socket
 
@@ -19,6 +18,7 @@ import socket
 required_packages = [
     "torch",
     "transformers",
+    "accelerate",
     "flask",
     "streamlit",
     "psutil",
@@ -74,6 +74,7 @@ def install_dependencies():
     except subprocess.CalledProcessError as e:
         logging.error(f"Failed to install dependencies: {e}")
         print(f"Error: Failed to install dependencies: {e}")
+        print("If pip found no matching version of torch, see 'Installing PyTorch' in README.md.")
         sys.exit(1)
 
 def validate_dependencies():
@@ -88,8 +89,8 @@ def validate_dependencies():
         logging.warning(f"Missing dependencies: {', '.join(missing_packages)}. Installing them now.")
         install_dependencies()
     else:
-        # Additionally, ensure bitsandbytes is up-to-date if on Linux
-        if platform.system() == 'Linux':
+        # Additionally, ensure bitsandbytes is up-to-date where NVIDIA GPUs are supported
+        if platform.system() != 'Darwin':
             try:
                 subprocess.check_call([sys.executable, '-m', 'pip', 'install', '--upgrade', 'bitsandbytes'])
                 logging.info("bitsandbytes is up-to-date.")
@@ -168,7 +169,7 @@ def setup_interactive():
     
     # Interactive prompt for quantization
     while True:
-        quantize_input = input("Do you want to apply dynamic quantization to reduce memory usage? (y/n): ").strip().lower()
+        quantize_input = input("Do you want to apply quantization to reduce memory usage? (y/n): ").strip().lower()
         if quantize_input in ['y', 'yes']:
             quantize = True
             break
@@ -204,17 +205,6 @@ def setup_flask_api(model_name, flask_port, quantize, reserved_memory):
     """
     Generate and return the Flask API script as a string.
     """
-    if quantize:
-        quantization_code = """        # Apply dynamic quantization
-        model = torch.quantization.quantize_dynamic(
-            model, {torch.nn.Linear}, dtype=torch.qint8
-        )
-        logging.info("Dynamic quantization applied.")
-"""
-    else:
-        quantization_code = """        logging.info("Proceeding without quantization.")
-"""
-
     flask_api_content = f"""#!/usr/bin/env python3
 import torch
 from flask import Flask, request, jsonify
@@ -223,10 +213,10 @@ import threading
 import logging
 import time
 import sys
-import platform
 import traceback
 import psutil
 from transformers import BitsAndBytesConfig
+from quantization import choose_quantization, quantize_linear_layers
 
 app = Flask(__name__)
 
@@ -254,33 +244,24 @@ def load_model():
         tokenizer = AutoTokenizer.from_pretrained('{model_name}')
 
         logging.info("Loading model...")
-        os_name = platform.system()
-        use_bitsandbytes = False
-
-        if os_name == 'Linux':
-            try:
-                import bitsandbytes as bnb
-                use_bitsandbytes = True
-                logging.info("bitsandbytes is available. Attempting to load model with 4-bit quantization.")
-            except ImportError:
-                logging.warning("bitsandbytes is not installed or not working. Proceeding without quantization.")
-        else:
-            logging.warning(f"Operating System '{{os_name}}' is not supported for bitsandbytes. Proceeding without quantization.")
+        quantization = choose_quantization({quantize})
+        logging.info(f"Quantization: {{quantization or 'none'}}")
 
         # Adjust max_memory based on system resources
         total_ram = psutil.virtual_memory().total
         reserved_memory = {reserved_memory}  # Reserved memory in bytes
         max_memory = total_ram - reserved_memory
 
-        max_memory_dict = {{}}
+        max_memory_dict = {{'cpu': int(max_memory)}}
         if torch.cuda.is_available():
-            max_memory_dict['cuda:0'] = int(max_memory)
+            # GPUs are addressed by index and have their own memory
+            for index in range(torch.cuda.device_count()):
+                max_memory_dict[index] = int(torch.cuda.mem_get_info(index)[0] * 0.9)
             device_map = 'auto'
         else:
-            max_memory_dict['cpu'] = int(max_memory)
             device_map = 'cpu'
 
-        if use_bitsandbytes:
+        if quantization == '4bit':
             bnb_config = BitsAndBytesConfig(
                 load_in_4bit=True,
                 bnb_4bit_use_double_quant=True,
@@ -301,7 +282,10 @@ def load_model():
                 max_memory=max_memory_dict,
                 low_cpu_mem_usage=True
             )
-{quantization_code}
+        if quantization == 'dynamic':
+            count = quantize_linear_layers(model)
+            logging.info(f"Dynamic 8-bit quantization applied to {{count}} layers.")
+
         model.eval()
         model_ready = True
         end_time = time.time()
@@ -436,6 +420,10 @@ if __name__ == "__main__":
             flask_api_content = setup_flask_api(model_name, flask_port, quantize, reserved_memory)
             # Write Flask API script to app.py
             flask_script_path = write_script(flask_api_content, "app.py", deploy_path)
+            # app.py imports quantization.py, so keep them together
+            quantization_source = Path(__file__).resolve().with_name("quantization.py")
+            if quantization_source.parent != Path(deploy_path).resolve():
+                shutil.copy(quantization_source, deploy_path)
             # Start the Flask API as a subprocess
             logging.info("Starting Flask API...")
             flask_process = subprocess.Popen(['python3', flask_script_path], stdout=subprocess.PIPE, stderr=subprocess.PIPE)

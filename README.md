@@ -18,11 +18,12 @@ This project provides a robust framework for deploying the **Falcon 7B** languag
 ---
 
 ## Requirements
-- **Python** 3.8 or higher
+- **Python** 3.11 or higher (what current PyTorch releases require)
 - At least **16 GB RAM** (6 GB available RAM recommended)
 - Dependencies:
   - `torch`
   - `transformers`
+  - `accelerate`
   - `flask`
   - `streamlit`
   - `psutil`
@@ -36,8 +37,8 @@ This project provides a robust framework for deploying the **Falcon 7B** languag
 
 ### 1. Clone the Repository
 ```bash
-git clone https://github.com/rogu3bear/falcon-7b-deployment.git
-cd falcon-7b-deployment
+git clone https://github.com/rogu3bear/falcon-deployment.git
+cd falcon-deployment
 ```
 
 ### 2. Create a Virtual Environment
@@ -50,6 +51,42 @@ source .venv/bin/activate  # On Windows: .venv\Scripts\activate
 Run the following to install the required Python packages:
 ```bash
 pip install -r requirements.txt
+```
+
+If pip reports `No matching distribution found for torch`, see the next section.
+
+### Installing PyTorch
+
+`pip install torch` is enough on Apple silicon Macs (macOS 14 or later), Linux
+(x86_64 and ARM64) and 64-bit Windows, with Python 3.11 to 3.15. When it is not:
+
+1. **Check Python first.** `python3 --version` inside the virtual environment
+   should be in that range, and `python3 -c "import platform; print(platform.machine())"`
+   should print `arm64` on an Apple silicon Mac. `x86_64` there means an Intel
+   build of Python; recreate the environment with a native one.
+2. **To choose a CUDA, ROCm or CPU-only build**, use the command given by the
+   [PyTorch install selector](https://pytorch.org/get-started/locally/).
+3. **Intel Macs:** the last prebuilt release is PyTorch 2.2.2, for Python 3.8 to
+   3.12. Current `transformers` releases need a newer PyTorch, so build from source.
+4. **Build from source** when no prebuilt package fits. You need a C++20 compiler
+   (on macOS, `xcode-select --install`), about 10 GB of free disk space and
+   30 to 60 minutes. With the virtual environment active:
+
+   ```bash
+   git clone --recursive https://github.com/pytorch/pytorch
+   cd pytorch
+   pip install --group dev
+   python3 -m pip install --no-build-isolation -v -e .
+   ```
+
+   GPU builds and Linux or Windows need more; follow
+   [PyTorch's source instructions](https://github.com/pytorch/pytorch#from-source).
+   Then return to this project and run `pip install -r requirements.txt` again.
+
+Check the result:
+
+```bash
+python3 -c "import torch; print(torch.__version__, torch.cuda.is_available())"
 ```
 
 ---
@@ -112,8 +149,11 @@ Go to your repository on GitHub, and open a pull request from the `add-troublesh
 ---
 
 ## Notes
-- **Performance Tip:** For systems with lower RAM, consider enabling dynamic quantization during setup.
-- **OS Compatibility:** Ensure `bitsandbytes` is installed if using 4-bit quantization on Linux.
+- **Quantization:** Answer `y` during setup to reduce memory use. The method follows the hardware:
+  - NVIDIA GPU with `bitsandbytes` installed (Linux or Windows): 4-bit.
+  - No NVIDIA GPU (including every Mac): 8-bit dynamic quantization on the CPU.
+
+  The log line `Quantization:` shows which one was used.
 
 For any issues, refer to the troubleshooting script or logs, or open an issue on GitHub.
 
